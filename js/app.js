@@ -34,12 +34,48 @@
       else if (!on && wl) { wl.release(); wl = null; }
     } catch (e) { /* nicht unterstützt */ }
   }
+  /* Nach dem Neuaufbau der Audio-Engine gehören alte Klangpuffer zum alten Kontext */
+  listener.onRebuild = function () { synth.cache = {}; };
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'visible' && listener.ctx && listener.ctx.state !== 'running') listener.ctx.resume().catch(function () {});
+    if (document.visibilityState === 'visible') {
+      if (listener.running) listener.revive();
+      else if (listener.ctx && listener.ctx.state !== 'running' && listener.ctx.state !== 'closed') listener.ctx.resume().catch(function () {});
+    }
   });
   document.addEventListener('pointerdown', function () {
-    if (listener.ctx && listener.ctx.state === 'suspended') listener.ctx.resume().catch(function () {});
+    if (listener.ctx && listener.ctx.state !== 'running' && listener.ctx.state !== 'closed') listener.ctx.resume().catch(function () {});
+    if (listener.running && listener.trackEnded) listener.revive();
   });
+  /* Pegelanzeige: der erste Balken leuchtet schon unterhalb der Schwelle, damit man sieht, dass etwas ankommt */
+  function meterLevels() { const g = listener.detector.gate; return [g * 0.35, g, g * 3, g * 8]; }
+  let silentWarned = false;
+  function checkSilent(label) {
+    if (!listener.silentInput) {
+      if (label && label.textContent === 'kein Signal') label.textContent = 'hört zu';
+      return false;
+    }
+    if (label) label.textContent = 'kein Signal';
+    if (!silentWarned && !ovEl.classList.contains('open')) { silentWarned = true; showSilentHelp(); }
+    return true;
+  }
+  function showSilentHelp() {
+    const d = openOverlay(
+      '<h2>Vom Mikrofon kommt nichts an</h2>' +
+      '<p>Die Freigabe hat geklappt, aber das Mikrofon liefert nur Stille. Das liegt fast immer an iOS selbst. Diese Schritte helfen meistens:</p>' +
+      '<ol class="steps"><li>Andere Apps schließen, die gerade das Mikrofon nutzen, etwa Anrufe, FaceTime, Sprachmemos oder eine Stimm-App.</li>' +
+      '<li>In den iPad-Einstellungen unter Safari → Mikrofon „Fragen“ oder „Erlauben“ wählen.</li>' +
+      '<li>Bluetooth-Kopfhörer trennen, damit das eingebaute Mikrofon benutzt wird.</li>' +
+      '<li>Die Seite neu laden und das Mikrofon noch einmal freigeben.</li></ol>' +
+      '<p class="dim small" id="diag"></p>' +
+      '<div class="row end"><button class="btn" data-a="reload">Seite neu laden</button><button class="btn primary" data-a="close">Verstanden</button></div>');
+    const st = listener.status();
+    d.querySelector('#diag').textContent = 'Technik: Audio ' + st.ctx + ', ' + st.sr + ' Hz · Mikrofonspur ' + st.track + (st.label ? ' (' + st.label + ')' : '');
+    d.addEventListener('click', function (e) {
+      const b = e.target.closest('[data-a]'); if (!b) return;
+      if (b.getAttribute('data-a') === 'reload') location.reload();
+      if (b.getAttribute('data-a') === 'close') closeOverlay();
+    });
+  }
 
   /* ---------- Fortschritt ---------- */
   function worldUnlocked(wi) {
@@ -103,6 +139,16 @@
     clearTimeout(toastT); toastT = setTimeout(function () { t.classList.remove('show'); }, 2600);
   }
 
+  function micError(e) {
+    const framed = window.top !== window.self;
+    if (!listener.supported || !window.isSecureContext) return 'Dieser Browser gibt das Mikrofon hier nicht frei. Öffne die App über ihre https-Adresse in Safari.';
+    if (framed) return 'Die App läuft gerade eingebettet in einer Vorschau. Dort sperrt der Browser das Mikrofon. Öffne sie über ihre eigene Adresse, oder probiere sie hier ohne Mikrofon aus.';
+    if (e && e.name === 'NotAllowedError') return 'Der Zugriff wurde abgelehnt. In Safari erlaubst du ihn über „aA“ in der Adressleiste, dann Website-Einstellungen und Mikrofon. Danach die Seite neu laden.';
+    if (e && e.name === 'NotFoundError') return 'Es wurde kein Mikrofon gefunden.';
+    if (e && e.name === 'NotReadableError') return 'Das Mikrofon ist gerade belegt, vermutlich von einer anderen App. Schließ sie und versuch es noch einmal.';
+    return 'Das Mikrofon ließ sich nicht starten (' + ((e && (e.name || e.message)) || 'unbekannter Fehler') + ').';
+  }
+
   /* Mikrofon anfragen, bevor ein Level oder das Stimmgerät startet */
   function needMic(onReady, always) {
     /* Das Stimmgerät braucht das Mikrofon auch im Testmodus */
@@ -115,14 +161,7 @@
       '<div class="row"><button class="btn primary" data-a="ok">Mikrofon einschalten</button>' + (always ? '' : '<button class="btn" data-a="test">Ohne Mikrofon ausprobieren</button>') + '<button class="btn ghost" data-a="cancel">Abbrechen</button></div>');
     d.querySelector('[data-a=ok]').onclick = function () {
       listener.start().then(function () { closeOverlay(); onReady(); }).catch(function (e) {
-        let msg;
-        const framed = window.top !== window.self;
-        if (!listener.supported || !window.isSecureContext) msg = 'Dieser Browser gibt das Mikrofon hier nicht frei. Öffne die App über ihre https-Adresse in Safari.';
-        else if (framed) msg = 'Die App läuft gerade eingebettet in einer Vorschau. Dort sperrt der Browser das Mikrofon. Öffne sie über ihre eigene Adresse, oder probiere sie hier ohne Mikrofon aus.';
-        else if (e && e.name === 'NotAllowedError') msg = 'Der Zugriff wurde abgelehnt. In Safari erlaubst du ihn über „aA“ in der Adressleiste, dann Website-Einstellungen und Mikrofon. Danach die Seite neu laden.';
-        else if (e && e.name === 'NotFoundError') msg = 'Es wurde kein Mikrofon gefunden.';
-        else msg = 'Das Mikrofon ließ sich nicht starten (' + esc((e && (e.name || e.message)) || 'unbekannter Fehler') + ').';
-        d.querySelector('#micerr').textContent = msg;
+        d.querySelector('#micerr').textContent = micError(e);
       });
     };
     if (!always) d.querySelector('[data-a=test]').onclick = function () { store.setSetting('test', true); closeOverlay(); toast('Testmodus: Töne tippst du unten auf dem Bildschirm.'); onReady(); };
@@ -554,9 +593,9 @@
     /* ----- Mikrofon ----- */
     const meterBars = appEl.querySelectorAll('#mic .meter i');
     function onFrame(f) {
-      const g = listener.detector.gate;
-      const lv = [g, g * 2.5, g * 6, g * 14];
+      const lv = meterLevels();
       for (let k = 0; k < 4; k++) meterBars[k].classList.toggle('on', f.rms >= lv[k]);
+      if (!test) checkSilent($('#mict'));
     }
     function onNote(ev) {
       if (st.over) return;
@@ -828,7 +867,8 @@
     function median(a) { const b = a.slice().sort(function (x, y) { return x - y; }); return b[Math.floor(b.length / 2)]; }
     function onFrame(f) {
       const g = listener.detector.gate;
-      [g, g * 2.5, g * 6, g * 14].forEach(function (lv, k) { bars[k].classList.toggle('on', f.rms >= lv); });
+      meterLevels().forEach(function (lv, k) { bars[k].classList.toggle('on', f.rms >= lv); });
+      checkSilent(appEl.querySelector('.tuner .mic span:last-child'));
       if (f.rms < g || !f.freq || f.clarity < 0.85) {
         if (performance.now() - lastValid > 900 && active) { active = false; tstat.textContent = 'Plek hört zu.'; tstat.className = 't-status'; inTune = 0; }
         return;
@@ -891,16 +931,17 @@
   }
 
   /* ================= EINSTELLUNGEN ================= */
-  function gateToSlider(g) { return Math.round(Math.max(1, Math.min(10, 1 + 9 * Math.log10(0.03 / g)))); }
+  function gateToSlider(g) { return Math.round(Math.max(1, Math.min(12, 1 + 9 * Math.log10(0.03 / g)))); }
   function sliderToGate(v) { return 0.03 * Math.pow(10, -(v - 1) / 9); }
   function openSettings() {
     const s = store.data.settings;
     const d = openOverlay(
       '<h2>Einstellungen</h2>' +
       '<div class="set"><label for="sens"><b>Mikrofon-Empfindlichkeit</b><span>Höher stellen, wenn Plek leise Töne überhört. Niedriger, wenn Geräusche als Töne zählen.</span></label>' +
-        '<input type="range" id="sens" min="1" max="10" step="1" value="' + gateToSlider(s.gate) + '">' +
+        '<input type="range" id="sens" min="1" max="12" step="1" value="' + gateToSlider(s.gate) + '">' +
         '<div class="lvl" aria-hidden="true"><i id="lvl"></i><b id="gmark"></b></div>' +
-        '<span class="dim small" id="lvlt">' + (listener.running ? 'Zupf eine Saite: Der Balken sollte deutlich über die Markierung gehen.' : 'Das Mikrofon ist noch aus. Der Pegel erscheint, sobald du ein Level oder das Stimmgerät startest.') + '</span></div>' +
+        '<div class="mictest"><span class="dim small" id="lvlt"></span><button class="btn small" data-a="mictest" id="mtbtn">' + I.mic + '<span>Mikrofon testen</span></button></div>' +
+        '<span class="diag" id="diag"></span></div>' +
       '<div class="set row-set"><label for="sfx"><b>Soundeffekte</b><span>Kurze Klänge bei richtigen und falschen Tönen.</span></label><input type="checkbox" class="switch" id="sfx"' + (s.sfx ? ' checked' : '') + '></div>' +
       '<div class="set row-set"><label for="tm"><b>Testmodus ohne Mikrofon</b><span>Töne tippst du auf dem Bildschirm an. Zum Ausprobieren, wenn keine Gitarre greifbar ist.</span></label><input type="checkbox" class="switch" id="tm"' + (s.test ? ' checked' : '') + '></div>' +
       '<div class="set"><b>Gut zu wissen</b><span>Plek hört nur die Tonhöhe, nicht die Saite oder den Bund. In den höheren Lagen spielst du die Noten trotzdem an der gezeigten Stelle, damit du das Griffbrett kennenlernst.</span></div>' +
@@ -910,13 +951,32 @@
     function markGate() { gm.style.left = Math.min(100, Math.sqrt(listener.detector.gate / 0.12) * 100) + '%'; }
     markGate();
     sens.oninput = function () { const g = sliderToGate(+sens.value); store.setSetting('gate', g); listener.setGate(g); markGate(); };
-    const off = listener.onFrame(function (f) { lvl.style.width = Math.min(100, Math.sqrt(f.rms / 0.12) * 100) + '%'; });
+    const lvlt = d.querySelector('#lvlt'), diag = d.querySelector('#diag'), mtbtn = d.querySelector('#mtbtn');
+    let lastDiag = 0, lastNote = '';
+    function micState() {
+      mtbtn.hidden = listener.running;
+      lvlt.textContent = listener.running ? 'Zupf eine Saite: Der Balken sollte deutlich über die Markierung gehen.' : 'Das Mikrofon ist noch aus.';
+    }
+    micState();
+    const off = listener.onFrame(function (f) {
+      lvl.style.width = Math.min(100, Math.sqrt(f.rms / 0.12) * 100) + '%';
+      if (f.freq && f.clarity > 0.85 && f.rms >= listener.detector.gate) lastNote = M.pcName(Math.round(P.freqToMidiFloat(f.freq, store.data.settings.a4))) + ' (' + f.freq.toFixed(1).replace('.', ',') + ' Hz)';
+      if (f.t - lastDiag < 400) return;
+      lastDiag = f.t;
+      const st = listener.status();
+      const db = f.peak > 0 ? Math.round(20 * Math.log10(f.peak)) + ' dB' : 'Stille';
+      diag.textContent = (st.silent ? 'Vom Mikrofon kommt nur Stille an. ' : '') + 'Erkannt: ' + (lastNote || '–') + ' · Spitze ' + db + ' · Audio ' + st.ctx + ', ' + st.sr + ' Hz · Spur ' + st.track;
+    });
     d.querySelector('#sfx').onchange = function (e) { store.setSetting('sfx', e.target.checked); synth.sfxOn = e.target.checked; };
     d.querySelector('#tm').onchange = function (e) { store.setSetting('test', e.target.checked); };
     d.addEventListener('click', function (e) {
       const b = e.target.closest('[data-a]'); if (!b) return;
       const a = b.getAttribute('data-a');
       if (a === 'close') { off(); closeOverlay(); go(MapScreen); }
+      if (a === 'mictest') {
+        listener.start().then(function () { store.setSetting('test', false); d.querySelector('#tm').checked = false; micState(); })
+          .catch(function (err) { lvlt.textContent = micError(err); });
+      }
       if (a === 'reset') { b.textContent = 'Wirklich löschen?'; b.setAttribute('data-a', 'reset2'); b.classList.add('danger'); }
       else if (a === 'reset2') { store.resetProgress(); mapWorld = 0; off(); closeOverlay(); go(MapScreen); toast('Fortschritt gelöscht.'); }
     });

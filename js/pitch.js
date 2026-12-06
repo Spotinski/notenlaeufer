@@ -139,31 +139,108 @@
         (root.AudioContext || root.webkitAudioContext));
     }
     ensureContext() {
-      if (!this.ctx) {
+      if (!this.ctx || this.ctx.state === 'closed') {
         const AC = root.AudioContext || root.webkitAudioContext;
         this.ctx = new AC();
       }
-      if (this.ctx.state === 'suspended') this.ctx.resume().catch(function () {});
+      /* Safari kennt neben "suspended" auch "interrupted" (z. B. nach einem Anruf) */
+      if (this.ctx.state !== 'running') this.ctx.resume().catch(function () {});
       return this.ctx;
     }
     async start() {
       if (this.running) return;
       if (!this.supported) throw new Error('unsupported');
+      /* iOS 17+: Wiedergabe und Aufnahme in derselben Audiositzung */
+      try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) { /* älteres iOS */ }
+      this.ensureContext(); /* noch innerhalb der Berührung entsperren */
+      this.stream = await this._getStream(false);
+      this._watchTrack();
+      this._build(true);
+      this.running = true;
+      this.healStep = 0;
+      this.silentInput = false;
+      requestAnimationFrame(this._loop);
+    }
+    async _getStream(plain) {
+      const c = plain ? { audio: true } : { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } };
+      try { return await navigator.mediaDevices.getUserMedia(c); }
+      catch (e) {
+        if (!plain && e && (e.name === 'OverconstrainedError' || e.name === 'TypeError')) return navigator.mediaDevices.getUserMedia({ audio: true });
+        throw e;
+      }
+    }
+    _watchTrack() {
+      const tr = this.stream && this.stream.getAudioTracks()[0];
+      this.trackEnded = false;
+      if (tr) tr.addEventListener('ended', () => { this.trackEnded = true; });
+    }
+    /* Verbindet Mikrofon und Analyse. Safari auf iOS liefert über einen Audio-Kontext,
+       der vor dem Mikrofon entstanden ist, häufig nur Stille. Deshalb wird er hier neu angelegt. */
+    _build(fresh) {
+      if (fresh && this.ctx) {
+        const old = this.ctx; this.ctx = null;
+        try { old.close(); } catch (e) { /* schon zu */ }
+      }
       const ctx = this.ensureContext();
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-      });
-      this.stream = stream;
-      this.src = ctx.createMediaStreamSource(stream);
+      this.src = ctx.createMediaStreamSource(this.stream);
       this.analyser = ctx.createAnalyser();
       this.analyser.fftSize = 4096;
       this.analyser.smoothingTimeConstant = 0;
+      /* stummer Abfluss zum Ausgang, damit Safari den Zweig sicher berechnet */
+      this.sink = ctx.createGain();
+      this.sink.gain.value = 0;
       this.src.connect(this.analyser);
+      this.analyser.connect(this.sink);
+      this.sink.connect(ctx.destination);
       this.buf = new Float32Array(this.analyser.fftSize);
       this.d = new Float32Array(1400);
-      this.running = true;
-      if (ctx.state === 'suspended') await ctx.resume();
-      requestAnimationFrame(this._loop);
+      this.zeroSince = performance.now();
+      this.heard = false;
+      if (ctx.state !== 'running') ctx.resume().catch(function () {});
+      if (this.onRebuild) this.onRebuild(ctx);
+    }
+    /* Kommt nach dem Start nur exakte Stille an, ist die Verbindung kaputt (ein echtes Mikrofon rauscht immer).
+       Stufe 1: Audio-Kontext neu, Stufe 2: Mikrofon ohne Sonderwünsche neu anfordern, danach melden. */
+    async _heal() {
+      if (this.healing) return;
+      this.healing = true;
+      try {
+        this.healStep = (this.healStep || 0) + 1;
+        if (this.healStep === 1) this._build(true);
+        else if (this.healStep === 2) {
+          if (this.stream) this.stream.getTracks().forEach(function (t) { t.stop(); });
+          this.stream = await this._getStream(true);
+          this._watchTrack();
+          this._build(true);
+        } else this.silentInput = true;
+      } catch (e) { this.silentInput = true; }
+      this.zeroSince = performance.now();
+      this.healing = false;
+    }
+    /* Nach einem App-Wechsel beendet iOS die Mikrofon-Spur: dann neu verbinden */
+    async revive() {
+      if (!this.running) return;
+      if (this.ctx && this.ctx.state !== 'running' && this.ctx.state !== 'closed') this.ctx.resume().catch(function () {});
+      const tr = this.stream && this.stream.getAudioTracks()[0];
+      if (this.trackEnded || !tr || tr.readyState === 'ended') {
+        try {
+          this.stream = await this._getStream(false);
+          this._watchTrack();
+          this._build(true);
+          this.healStep = 0; this.silentInput = false;
+        } catch (e) { this.silentInput = true; }
+      }
+    }
+    status() {
+      const tr = this.stream && this.stream.getAudioTracks()[0];
+      let set = {};
+      try { set = tr && tr.getSettings ? tr.getSettings() : {}; } catch (e) { /* egal */ }
+      return {
+        ctx: this.ctx ? this.ctx.state : 'keiner', sr: this.ctx ? this.ctx.sampleRate : 0,
+        track: tr ? tr.readyState + (tr.muted ? ', stumm' : '') + (tr.enabled ? '' : ', aus') : 'keine',
+        label: tr ? tr.label : '', micRate: set.sampleRate || null,
+        heard: !!this.heard, step: this.healStep || 0, silent: !!this.silentInput
+      };
     }
     stop() {
       this.running = false;
@@ -188,9 +265,11 @@
       const buf = this.buf;
       this.analyser.getFloatTimeDomainData(buf);
       const n = buf.length;
-      let sum = 0;
-      for (let i = n - 1024; i < n; i++) sum += buf[i] * buf[i];
+      let sum = 0, peak = 0;
+      for (let i = n - 1024; i < n; i++) { const v = buf[i]; sum += v * v; const a = v < 0 ? -v : v; if (a > peak) peak = a; }
       const rms = Math.sqrt(sum / 1024);
+      if (peak > 1e-6) { this.heard = true; this.silentInput = false; this.healStep = 0; this.zeroSince = t; }
+      else if (!this.healing && t - this.zeroSince > 2000) this._heal();
       const sr = this.ctx.sampleRate;
       let res = null;
       if (rms >= this.detector.gate * 0.6) {
@@ -198,7 +277,7 @@
         const W = 2048;
         res = yin(buf, n - W - maxTau, W, sr, this.minF, this.maxF, 0.12, this.d);
       }
-      const frame = { t: t, rms: rms, freq: res ? res.freq : null, clarity: res ? res.clarity : 0 };
+      const frame = { t: t, rms: rms, peak: peak, freq: res ? res.freq : null, clarity: res ? res.clarity : 0 };
       this.frameHandlers.forEach(function (fn) { fn(frame); });
       const ev = this.detector.process(frame);
       if (ev) this.noteHandlers.forEach(function (fn) { fn(ev); });

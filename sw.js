@@ -1,5 +1,5 @@
 /* Notenläufer – Offline-Zwischenspeicher */
-const CACHE = 'notenlaeufer-v1';
+const CACHE = 'notenlaeufer-v2';
 const FILES = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/pitch.js', 'js/music.js', 'js/content.js', 'js/store.js', 'js/synth.js', 'js/app.js',
