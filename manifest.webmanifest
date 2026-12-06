@@ -1,0 +1,17 @@
+{
+  "name": "Notenläufer",
+  "short_name": "Notenläufer",
+  "description": "Noten lesen lernen mit der Gitarre",
+  "lang": "de",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#CDEBF7",
+  "theme_color": "#CDEBF7",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

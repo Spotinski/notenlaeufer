@@ -1,0 +1,216 @@
+/* Notenläufer – Tonerkennung
+   YIN-Verfahren für die Grundfrequenz, dazu eine Anschlagserkennung,
+   damit jeder gespielte Ton genau einmal gewertet wird. */
+(function (root) {
+  'use strict';
+
+  /* YIN (de Cheveigné & Kawahara 2002).
+     buf: Samples, offset/W: Analysefenster, d: Arbeitsspeicher (Float32Array). */
+  function yin(buf, offset, W, sr, minF, maxF, thr, d) {
+    const maxTau = Math.min(Math.floor(sr / minF), buf.length - offset - W, d.length - 2);
+    const minTau = Math.max(2, Math.floor(sr / maxF));
+    if (maxTau <= minTau + 2) return null;
+    d[0] = 1;
+    let running = 0;
+    for (let tau = 1; tau <= maxTau; tau++) {
+      let s = 0;
+      for (let j = 0; j < W; j++) {
+        const v = buf[offset + j] - buf[offset + j + tau];
+        s += v * v;
+      }
+      running += s;
+      d[tau] = running > 0 ? (s * tau) / running : 1;
+    }
+    let found = -1;
+    let bestTau = -1;
+    let bestVal = Infinity;
+    for (let tau = minTau; tau < maxTau; tau++) {
+      if (d[tau] < thr) {
+        while (tau + 1 < maxTau && d[tau + 1] < d[tau]) tau++;
+        found = tau;
+        break;
+      }
+      if (d[tau] < bestVal) { bestVal = d[tau]; bestTau = tau; }
+    }
+    let tau = found;
+    if (tau < 0) {
+      if (bestVal < 0.3) tau = bestTau; else return null;
+    }
+    let t = tau;
+    if (tau > 1 && tau < maxTau) {
+      const a = d[tau - 1], b = d[tau], c = d[tau + 1];
+      const den = a - 2 * b + c;
+      if (den > 0) t = tau + (0.5 * (a - c)) / den;
+    }
+    return { freq: sr / t, clarity: 1 - d[tau] };
+  }
+
+  function freqToMidiFloat(f, a4) { return 69 + 12 * Math.log2(f / (a4 || 440)); }
+  function midiToFreq(m, a4) { return (a4 || 440) * Math.pow(2, (m - 69) / 12); }
+
+  /* Macht aus einem Strom von Analyse-Frames einzelne Ton-Ereignisse.
+     Ein Ton zählt, wenn er nach einem Anschlag (oder nach Stille) einige Frames stabil ist. */
+  class NoteDetector {
+    constructor(o) {
+      o = o || {};
+      this.gate = o.gate != null ? o.gate : 0.01;
+      this.stableNeeded = o.stableNeeded || 3;
+      this.onsetRatio = o.onsetRatio || 1.8;
+      this.minMidi = o.minMidi || 38;
+      this.maxMidi = o.maxMidi || 90;
+      this.a4 = o.a4 || 440;
+      this.reset();
+    }
+    reset() {
+      this.armed = true;
+      this.requireArm = false;
+      this.cand = null;
+      this.count = 0;
+      this.silent = 0;
+      this.hist = [];
+      this.lastEmit = null;
+      this.suppressUntil = 0;
+    }
+    suppress(untilTime) {
+      this.suppressUntil = Math.max(this.suppressUntil, untilTime);
+    }
+    process(f) {
+      const h = this.hist;
+      let minRecent = Infinity;
+      for (let i = Math.max(0, h.length - 6); i < h.length; i++) if (h[i] < minRecent) minRecent = h[i];
+      if (!isFinite(minRecent)) minRecent = 0;
+      h.push(f.rms);
+      if (h.length > 12) h.shift();
+
+      if (f.t < this.suppressUntil) {
+        this.cand = null; this.count = 0; this.armed = false; this.requireArm = true;
+        return null;
+      }
+      if (f.rms < this.gate) {
+        this.silent++;
+        if (this.silent >= 2) { this.armed = true; this.requireArm = false; }
+        this.cand = null; this.count = 0;
+        return null;
+      }
+      this.silent = 0;
+      if (f.rms > minRecent * this.onsetRatio && f.rms - minRecent > this.gate * 0.5) {
+        this.armed = true; this.requireArm = false; this.cand = null; this.count = 0;
+      }
+      if (!f.freq || f.clarity < 0.82) { this.cand = null; this.count = 0; return null; }
+      const mf = freqToMidiFloat(f.freq, this.a4);
+      const m = Math.round(mf);
+      if (m < this.minMidi || m > this.maxMidi) { this.cand = null; this.count = 0; return null; }
+      if (m === this.cand) this.count++; else { this.cand = m; this.count = 1; }
+
+      if (this.armed) {
+        if (this.count >= this.stableNeeded) return this._emit(m, mf, f);
+      } else if (!this.requireArm && m !== this.lastEmit && this.count >= this.stableNeeded + 3 &&
+                 f.clarity >= 0.9 && f.rms >= this.gate * 1.5) {
+        /* Tonwechsel ohne deutlichen Anschlag, z. B. Aufschlagen mit dem Finger */
+        return this._emit(m, mf, f);
+      }
+      return null;
+    }
+    _emit(m, mf, f) {
+      this.armed = false;
+      this.lastEmit = m;
+      this.count = -100000;
+      return { midi: m, cents: Math.round((mf - m) * 100), freq: f.freq, t: f.t };
+    }
+  }
+
+  /* Mikrofon-Anbindung über die Web-Audio-API */
+  class Listener {
+    constructor() {
+      this.ctx = null;
+      this.stream = null;
+      this.analyser = null;
+      this.running = false;
+      this.detector = new NoteDetector();
+      this.frameHandlers = new Set();
+      this.noteHandlers = new Set();
+      this.minF = 70;
+      this.maxF = 1400;
+      this.lastT = 0;
+      this._loop = this._loop.bind(this);
+    }
+    get supported() {
+      return !!(root.navigator && navigator.mediaDevices && navigator.mediaDevices.getUserMedia &&
+        (root.AudioContext || root.webkitAudioContext));
+    }
+    ensureContext() {
+      if (!this.ctx) {
+        const AC = root.AudioContext || root.webkitAudioContext;
+        this.ctx = new AC();
+      }
+      if (this.ctx.state === 'suspended') this.ctx.resume().catch(function () {});
+      return this.ctx;
+    }
+    async start() {
+      if (this.running) return;
+      if (!this.supported) throw new Error('unsupported');
+      const ctx = this.ensureContext();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      });
+      this.stream = stream;
+      this.src = ctx.createMediaStreamSource(stream);
+      this.analyser = ctx.createAnalyser();
+      this.analyser.fftSize = 4096;
+      this.analyser.smoothingTimeConstant = 0;
+      this.src.connect(this.analyser);
+      this.buf = new Float32Array(this.analyser.fftSize);
+      this.d = new Float32Array(1400);
+      this.running = true;
+      if (ctx.state === 'suspended') await ctx.resume();
+      requestAnimationFrame(this._loop);
+    }
+    stop() {
+      this.running = false;
+      if (this.stream) this.stream.getTracks().forEach(function (t) { t.stop(); });
+      this.stream = null;
+    }
+    setGate(g) { this.detector.gate = g; }
+    setA4(a) { this.detector.a4 = a; }
+    suppress(ms) { this.detector.suppress(performance.now() + ms); }
+    resetDetector() { const g = this.detector.gate, a = this.detector.a4; this.detector.reset(); this.detector.gate = g; this.detector.a4 = a; }
+    onFrame(fn) { this.frameHandlers.add(fn); return () => this.frameHandlers.delete(fn); }
+    onNote(fn) { this.noteHandlers.add(fn); return () => this.noteHandlers.delete(fn); }
+    _loop(now) {
+      if (!this.running) return;
+      requestAnimationFrame(this._loop);
+      if (now - this.lastT < 28) return;
+      this.lastT = now;
+      if (!this.frameHandlers.size && !this.noteHandlers.size) return;
+      this._analyze(performance.now());
+    }
+    _analyze(t) {
+      const buf = this.buf;
+      this.analyser.getFloatTimeDomainData(buf);
+      const n = buf.length;
+      let sum = 0;
+      for (let i = n - 1024; i < n; i++) sum += buf[i] * buf[i];
+      const rms = Math.sqrt(sum / 1024);
+      const sr = this.ctx.sampleRate;
+      let res = null;
+      if (rms >= this.detector.gate * 0.6) {
+        const maxTau = Math.floor(sr / this.minF) + 2;
+        const W = 2048;
+        res = yin(buf, n - W - maxTau, W, sr, this.minF, this.maxF, 0.12, this.d);
+      }
+      const frame = { t: t, rms: rms, freq: res ? res.freq : null, clarity: res ? res.clarity : 0 };
+      this.frameHandlers.forEach(function (fn) { fn(frame); });
+      const ev = this.detector.process(frame);
+      if (ev) this.noteHandlers.forEach(function (fn) { fn(ev); });
+    }
+    /* Für den Testmodus: Ton direkt einspeisen */
+    inject(midi) {
+      const ev = { midi: midi, cents: 0, freq: midiToFreq(midi, this.detector.a4), t: performance.now() };
+      this.noteHandlers.forEach(function (fn) { fn(ev); });
+    }
+  }
+
+  const api = { yin: yin, NoteDetector: NoteDetector, Listener: Listener, freqToMidiFloat: freqToMidiFloat, midiToFreq: midiToFreq };
+  root.NLPitch = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})(typeof window !== 'undefined' ? window : globalThis);
