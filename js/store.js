@@ -4,7 +4,7 @@
   const KEY = 'notenlaeufer.v1';
   const DEF = {
     stars: {}, coins: 0, notes: {}, plays: 0,
-    settings: { gate: 0.0065, sfx: true, a4: 440, test: false }
+    settings: { sens: 9, sfx: true, a4: 440, test: false, gv: 3 }
   };
   function clone(o) { return JSON.parse(JSON.stringify(o)); }
   function load() {
@@ -15,8 +15,8 @@
         const o = clone(DEF);
         Object.keys(d).forEach(function (k) { o[k] = d[k]; });
         o.settings = Object.assign(clone(DEF.settings), d.settings || {});
-        /* alter Standardwert war für iPad-Mikrofone zu streng */
-        if (o.settings.gate === 0.012) o.settings.gate = DEF.settings.gate;
+        /* ältere Versionen hatten eine feste Schwelle, die für iPad-Mikrofone zu streng war */
+        if (!(d.settings && d.settings.gv >= 3)) { delete o.settings.gate; o.settings.sens = DEF.settings.sens; o.settings.gv = 3; }
         return o;
       }
     } catch (e) { /* Speicher nicht verfügbar: dann nur für diese Sitzung */ }

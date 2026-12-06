@@ -7,7 +7,7 @@
   const ovEl = document.getElementById('overlay');
   const listener = new P.Listener();
   const synth = new window.NLSynth.Synth(function () { return listener.ensureContext(); });
-  listener.setGate(store.data.settings.gate);
+  listener.setSensitivity(sensToK(store.data.settings.sens));
   listener.setA4(store.data.settings.a4);
   synth.sfxOn = store.data.settings.sfx;
 
@@ -47,7 +47,7 @@
     if (listener.running && listener.trackEnded) listener.revive();
   });
   /* Pegelanzeige: der erste Balken leuchtet schon unterhalb der Schwelle, damit man sieht, dass etwas ankommt */
-  function meterLevels() { const g = listener.detector.gate; return [g * 0.35, g, g * 3, g * 8]; }
+  function meterLevels() { const g = listener.effGate(); return [g * 0.35, g, g * 3, g * 8]; }
   let silentWarned = false;
   function checkSilent(label) {
     if (!listener.silentInput) {
@@ -866,7 +866,8 @@
     const bars = appEl.querySelectorAll('.mic .meter i');
     function median(a) { const b = a.slice().sort(function (x, y) { return x - y; }); return b[Math.floor(b.length / 2)]; }
     function onFrame(f) {
-      const g = listener.detector.gate;
+      /* fürs Stimmen reicht ein klarer Ton knapp über dem Rauschen: lange klingende Saiten bleiben sichtbar */
+      const g = Math.min(listener.effGate(), Math.max(5e-5, (f.floor || 0) * 2));
       meterLevels().forEach(function (lv, k) { bars[k].classList.toggle('on', f.rms >= lv); });
       checkSilent(appEl.querySelector('.tuner .mic span:last-child'));
       if (f.rms < g || !f.freq || f.clarity < 0.85) {
@@ -931,14 +932,14 @@
   }
 
   /* ================= EINSTELLUNGEN ================= */
-  function gateToSlider(g) { return Math.round(Math.max(1, Math.min(12, 1 + 9 * Math.log10(0.03 / g)))); }
-  function sliderToGate(v) { return 0.03 * Math.pow(10, -(v - 1) / 9); }
+  /* Regler 1 bis 12: ein Ton muss das 40-fache (+32 dB) bis 2-fache (+6 dB) des Grundrauschens erreichen */
+  function sensToK(v) { return 40 * Math.pow(0.05, (Math.max(1, Math.min(12, v || 9)) - 1) / 11); }
   function openSettings() {
     const s = store.data.settings;
     const d = openOverlay(
       '<h2>Einstellungen</h2>' +
-      '<div class="set"><label for="sens"><b>Mikrofon-Empfindlichkeit</b><span>Höher stellen, wenn Plek leise Töne überhört. Niedriger, wenn Geräusche als Töne zählen.</span></label>' +
-        '<input type="range" id="sens" min="1" max="12" step="1" value="' + gateToSlider(s.gate) + '">' +
+      '<div class="set"><label for="sens"><b>Mikrofon-Empfindlichkeit</b><span>Die App misst das Grundrauschen deines Mikrofons selbst. Höher stellen, wenn Plek leise Töne überhört. Niedriger, wenn Stimmen oder Geräusche als Töne zählen.</span></label>' +
+        '<input type="range" id="sens" min="1" max="12" step="1" value="' + (s.sens || 9) + '">' +
         '<div class="lvl" aria-hidden="true"><i id="lvl"></i><b id="gmark"></b></div>' +
         '<div class="mictest"><span class="dim small" id="lvlt"></span><button class="btn small" data-a="mictest" id="mtbtn">' + I.mic + '<span>Mikrofon testen</span></button></div>' +
         '<span class="diag" id="diag"></span></div>' +
@@ -948,9 +949,11 @@
       '<div class="set row-set"><div><b>Fortschritt zurücksetzen</b><span>Sterne, Münzen und Notenstatistik werden gelöscht.</span></div><button class="btn" data-a="reset">Zurücksetzen</button></div>' +
       '<div class="row end"><button class="btn primary" data-a="close">Fertig</button></div>', 'settings');
     const sens = d.querySelector('#sens'), lvl = d.querySelector('#lvl'), gm = d.querySelector('#gmark');
-    function markGate() { gm.style.left = Math.min(100, Math.sqrt(listener.detector.gate / 0.12) * 100) + '%'; }
+    /* Pegel in dB anzeigen: −80 dB links, −10 dB rechts */
+    function dbPos(x) { return Math.max(0, Math.min(100, ((x > 0 ? 20 * Math.log10(x) : -120) + 80) / 70 * 100)); }
+    function markGate() { gm.style.left = dbPos(listener.effGate()) + '%'; }
     markGate();
-    sens.oninput = function () { const g = sliderToGate(+sens.value); store.setSetting('gate', g); listener.setGate(g); markGate(); };
+    sens.oninput = function () { store.setSetting('sens', +sens.value); listener.setSensitivity(sensToK(+sens.value)); markGate(); };
     const lvlt = d.querySelector('#lvlt'), diag = d.querySelector('#diag'), mtbtn = d.querySelector('#mtbtn');
     let lastDiag = 0, lastNote = '';
     function micState() {
@@ -959,13 +962,14 @@
     }
     micState();
     const off = listener.onFrame(function (f) {
-      lvl.style.width = Math.min(100, Math.sqrt(f.rms / 0.12) * 100) + '%';
-      if (f.freq && f.clarity > 0.85 && f.rms >= listener.detector.gate) lastNote = M.pcName(Math.round(P.freqToMidiFloat(f.freq, store.data.settings.a4))) + ' (' + f.freq.toFixed(1).replace('.', ',') + ' Hz)';
+      lvl.style.width = dbPos(f.rms) + '%';
+      markGate();
+      if (f.freq && f.clarity > 0.85 && f.rms >= listener.effGate()) lastNote = M.pcName(Math.round(P.freqToMidiFloat(f.freq, store.data.settings.a4))) + ' (' + f.freq.toFixed(1).replace('.', ',') + ' Hz)';
       if (f.t - lastDiag < 400) return;
       lastDiag = f.t;
       const st = listener.status();
-      const db = f.peak > 0 ? Math.round(20 * Math.log10(f.peak)) + ' dB' : 'Stille';
-      diag.textContent = (st.silent ? 'Vom Mikrofon kommt nur Stille an. ' : '') + 'Erkannt: ' + (lastNote || '–') + ' · Spitze ' + db + ' · Audio ' + st.ctx + ', ' + st.sr + ' Hz · Spur ' + st.track;
+      const dB = function (x) { return x > 0 ? Math.round(20 * Math.log10(x)) + ' dB' : 'Stille'; };
+      diag.textContent = (st.silent ? 'Vom Mikrofon kommt nur Stille an. ' : '') + 'Erkannt: ' + (lastNote || '–') + ' · Spitze ' + dB(f.peak) + ' · Rauschen ' + dB(f.floor) + ' · Schwelle ' + dB(listener.effGate()) + ' · Audio ' + st.ctx + ', ' + st.sr + ' Hz · Spur ' + st.track;
     });
     d.querySelector('#sfx').onchange = function (e) { store.setSetting('sfx', e.target.checked); synth.sfxOn = e.target.checked; };
     d.querySelector('#tm').onchange = function (e) { store.setSetting('test', e.target.checked); };

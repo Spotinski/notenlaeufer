@@ -69,6 +69,7 @@
       this.silent = 0;
       this.hist = [];
       this.lastEmit = null;
+      this.lastEmitT = -1e9;
       this.suppressUntil = 0;
     }
     suppress(untilTime) {
@@ -86,14 +87,17 @@
         this.cand = null; this.count = 0; this.armed = false; this.requireArm = true;
         return null;
       }
-      if (f.rms < this.gate) {
+      const gate = this.gate;
+      if (f.rms < gate) {
         this.silent++;
         if (this.silent >= 2) { this.armed = true; this.requireArm = false; }
         this.cand = null; this.count = 0;
         return null;
       }
       this.silent = 0;
-      if (f.rms > minRecent * this.onsetRatio && f.rms - minRecent > this.gate * 0.5) {
+      /* Anschlag: neu scharf schalten. Ist der Detektor schon scharf, läuft die Zählung weiter,
+         sonst würden leise, kurz klingende Töne nie die nötigen stabilen Frames erreichen. */
+      if (!this.armed && f.t - this.lastEmitT > 120 && f.rms > minRecent * this.onsetRatio && f.rms - minRecent > gate * 0.5) {
         this.armed = true; this.requireArm = false; this.cand = null; this.count = 0;
       }
       if (!f.freq || f.clarity < 0.82) { this.cand = null; this.count = 0; return null; }
@@ -105,7 +109,7 @@
       if (this.armed) {
         if (this.count >= this.stableNeeded) return this._emit(m, mf, f);
       } else if (!this.requireArm && m !== this.lastEmit && this.count >= this.stableNeeded + 3 &&
-                 f.clarity >= 0.9 && f.rms >= this.gate * 1.5) {
+                 f.clarity >= 0.9 && f.rms >= gate * 1.5) {
         /* Tonwechsel ohne deutlichen Anschlag, z. B. Aufschlagen mit dem Finger */
         return this._emit(m, mf, f);
       }
@@ -114,6 +118,9 @@
     _emit(m, mf, f) {
       this.armed = false;
       this.lastEmit = m;
+      /* Vergleichsbasis für den nächsten Anschlag ist der Pegel ab jetzt, nicht die Stille davor */
+      this.hist = [f.rms];
+      this.lastEmitT = f.t;
       this.count = -100000;
       return { midi: m, cents: Math.round((mf - m) * 100), freq: f.freq, t: f.t };
     }
@@ -189,12 +196,16 @@
       /* stummer Abfluss zum Ausgang, damit Safari den Zweig sicher berechnet */
       this.sink = ctx.createGain();
       this.sink.gain.value = 0;
-      this.src.connect(this.analyser);
+      /* nur den Tonbereich der Gitarre durchlassen: weniger Rauschen, Brummen und Griffgeräusche */
+      this.hp = ctx.createBiquadFilter(); this.hp.type = 'highpass'; this.hp.frequency.value = 60; this.hp.Q.value = 0.7;
+      this.lp = ctx.createBiquadFilter(); this.lp.type = 'lowpass'; this.lp.frequency.value = 2000; this.lp.Q.value = 0.7;
+      this.src.connect(this.hp); this.hp.connect(this.lp); this.lp.connect(this.analyser);
       this.analyser.connect(this.sink);
       this.sink.connect(ctx.destination);
       this.buf = new Float32Array(this.analyser.fftSize);
       this.d = new Float32Array(1400);
       this.zeroSince = performance.now();
+      this.warmUntil = performance.now() + 450; /* Puffer füllt sich, das Mikrofon regelt sich ein */
       this.heard = false;
       if (ctx.state !== 'running') ctx.resume().catch(function () {});
       if (this.onRebuild) this.onRebuild(ctx);
@@ -248,9 +259,13 @@
       this.stream = null;
     }
     setGate(g) { this.detector.gate = g; }
+    /* Empfindlichkeit als Abstand zum Grundrauschen (Faktor auf den Rauschpegel) */
+    setSensitivity(k) { this.sensK = k; }
     setA4(a) { this.detector.a4 = a; }
     suppress(ms) { this.detector.suppress(performance.now() + ms); }
     resetDetector() { const g = this.detector.gate, a = this.detector.a4; this.detector.reset(); this.detector.gate = g; this.detector.a4 = a; }
+    /* Schwelle, ab der ein Signal als Ton zählt */
+    effGate() { return this.detector.gate; }
     onFrame(fn) { this.frameHandlers.add(fn); return () => this.frameHandlers.delete(fn); }
     onNote(fn) { this.noteHandlers.add(fn); return () => this.noteHandlers.delete(fn); }
     _loop(now) {
@@ -272,12 +287,21 @@
       else if (!this.healing && t - this.zeroSince > 2000) this._heal();
       const sr = this.ctx.sampleRate;
       let res = null;
-      if (rms >= this.detector.gate * 0.6) {
+      /* Grundrauschen verfolgen: sinkt schnell, steigt nur langsam (damit klingende Töne es kaum anheben) */
+      /* Grundrauschen: sinkt zügig, wenn es länger leise ist, steigt nur sehr langsam.
+         Kurze Einbrüche und die Anlaufphase nach dem Start zählen nicht mit. */
+      if (peak > 1e-6 && !(t < this.warmUntil)) {
+        const fl = this.floor > 0 ? this.floor : rms;
+        this.floor = Math.max(1e-6, rms < fl ? fl + (rms - fl) * 0.08 : Math.min(fl * 1.0008, 0.05));
+      }
+      /* Schwelle folgt dem Rauschen: so passt sie zu jedem Mikrofon, auch zum leisen iPad-Eingang */
+      if (this.sensK) this.detector.gate = this.floor > 0 ? Math.max(5e-5, this.floor * this.sensK) : 0.002;
+      if (rms >= this.effGate() * 0.6) {
         const maxTau = Math.floor(sr / this.minF) + 2;
         const W = 2048;
         res = yin(buf, n - W - maxTau, W, sr, this.minF, this.maxF, 0.12, this.d);
       }
-      const frame = { t: t, rms: rms, peak: peak, freq: res ? res.freq : null, clarity: res ? res.clarity : 0 };
+      const frame = { t: t, rms: rms, peak: peak, floor: this.floor, freq: res ? res.freq : null, clarity: res ? res.clarity : 0 };
       this.frameHandlers.forEach(function (fn) { fn(frame); });
       const ev = this.detector.process(frame);
       if (ev) this.noteHandlers.forEach(function (fn) { fn(ev); });
